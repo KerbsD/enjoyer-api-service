@@ -5,9 +5,8 @@ import helmet from "helmet";
 
 import { env } from "./configs/env.ts";
 import corsOptions from "./configs/corsOption.ts";
-import { pool } from "./db/index.ts";
-
 import { apiTrafficLimiter } from "./lib/authLimiter.ts";
+import { isCheckoutDatabaseReady } from "./lib/readiness.ts";
 
 import { requestLogger } from "./middlewares/requestLogger.ts";
 import errorHandler from "./middlewares/errorHandler.ts";
@@ -57,7 +56,6 @@ app.use(requestLogger);
 app.use(helmet());
 app.use(noStore);
 app.use(cors(corsOptions));
-app.use(express.json({ limit: "10kb" }));
 app.use(cookieParser());
 
 app.get("/health", (_req, res) => {
@@ -70,8 +68,8 @@ const READINESS_CACHE_MS = 5_000;
 app.get("/health/ready", async (_req, res) => {
   if (Date.now() - dbReadiness.checkedAt > READINESS_CACHE_MS) {
     try {
-      await pool.query("select 1");
-      dbReadiness = { ok: true, checkedAt: Date.now() };
+      const ok = await isCheckoutDatabaseReady();
+      dbReadiness = { ok, checkedAt: Date.now() };
     } catch {
       dbReadiness = { ok: false, checkedAt: Date.now() };
     }
@@ -84,6 +82,11 @@ app.get("/health/ready", async (_req, res) => {
 app.use("/tables/realtime", tableRealtime);
 app.use("/staff/realtime", staffRealtime);
 app.use(apiTrafficLimiter);
+
+// Checkout parses its own requests after rate limiting. Only draft endpoints
+// need a larger body than the app-wide JSON limit.
+app.use("/tables/checkout", checkoutRoute);
+app.use(express.json({ limit: "10kb" }));
 
 // Staff authentication. There is no public sign-up: accounts are created by
 // the Owner, and /auth/password/reset also completes an invite.
@@ -98,7 +101,6 @@ app.use("/auth/invite", inviteRoute);
 app.get("/menu", handlePublicMenu);
 app.get("/store/status", getPublicStoreStatus);
 app.use("/tables/orders", publicOrdersRoute);
-app.use("/tables/checkout", checkoutRoute);
 app.post(["/tables/open", "/tables/resume"], requireOrderingNetwork);
 app.use("/tables", publicTablesRoute);
 app.use("/tables", notFound);

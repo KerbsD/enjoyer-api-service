@@ -714,6 +714,18 @@ test("the retired shared cart and placement paths return 404", async () => {
   assert.equal(writes.length, 0);
 });
 
+test("checkout draft endpoints have their own bounded JSON body limit", async () => {
+  setup();
+  for (const path of ["/auth/login", "/tables/checkout/resolve"]) {
+    assert.equal((await request("POST", path, { extra: "a".repeat(12_000) })).status, 413);
+  }
+  for (const path of ["/tables/checkout/review", "/tables/checkout"]) {
+    assert.equal((await request("POST", path, { extra: "a".repeat(12_000) })).status, 400);
+    assert.equal((await request("POST", path, { extra: "a".repeat(200_000) })).status, 413);
+  }
+  assert.equal(writes.length, 0);
+});
+
 test("only the owner can enroll a terminal and only its credential can update the IP", async () => {
   const path = "/admin/ordering-network";
   setup([[manager]]);

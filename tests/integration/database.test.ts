@@ -6,7 +6,6 @@ import { Pool } from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { eq } from "drizzle-orm";
 import bcrypt from "bcrypt";
-import express from "express";
 import type { Request, Response } from "express";
 
 // Explicit opt-in only; NEVER fall back to the app's DATABASE_URL. Each run
@@ -90,7 +89,7 @@ test(
     mock.module("../../src/lib/logger.ts", {
       namedExports: {
         securityLog() {},
-        logger: { error() {} },
+        logger: { error() {}, info() {}, warn() {} },
         serializeError: () => ({}),
       },
     });
@@ -163,23 +162,31 @@ test(
     }
     const fingerprint = { ip: "192.0.2.1", userAgent: "IntegrationBrowser" };
 
+    await t.test("checkout readiness requires the migrated schema", async () => {
+      const { isCheckoutDatabaseReady } = await import("../../src/lib/readiness.ts");
+      assert.equal(await isCheckoutDatabaseReady(), true);
+      await pool.query("alter table checkout_attempts rename column receipt to pending_receipt");
+      try {
+        assert.equal(await isCheckoutDatabaseReady(), false);
+      } finally {
+        await pool.query("alter table checkout_attempts rename column pending_receipt to receipt");
+      }
+      await pool.query("alter table checkout_attempts rename to pending_checkout_attempts");
+      try {
+        assert.equal(await isCheckoutDatabaseReady(), false);
+      } finally {
+        await pool.query("alter table pending_checkout_attempts rename to checkout_attempts");
+      }
+    });
+
     await t.test(
       "HTTP checkout prices drafts, fences uncertain attempts and shares limits across phones",
       async (checkoutTest) => {
         const { checkoutAttempts, holidayOverrides, menuOptions, orders, settings } =
           await import("../../src/db/schema.ts");
         const { getStoreStatus } = await import("../../src/lib/storeHours.ts");
-        const { default: checkout } = await import("../../src/routes/orders/checkout.ts");
-        const { default: publicOrders } = await import("../../src/routes/orders/public.ts");
-        const { default: publicTables } = await import("../../src/routes/tables/public.ts");
-        const { tableRealtime } = await import("../../src/routes/realtime.ts");
+        const { default: app } = await import("../../src/app.ts");
         const { closeTable, confirmOrder, listStaffOrders } = await import("../../src/controllers/orders/staff.ts");
-        const app = express();
-        app.use(express.json());
-        app.use("/tables/checkout", checkout);
-        app.use("/tables/orders", publicOrders);
-        app.use("/tables/realtime", tableRealtime);
-        app.use("/tables", publicTables);
         const server = app.listen(0, "127.0.0.1");
         checkoutTest.after(async () => {
           server.closeAllConnections();
@@ -189,7 +196,10 @@ test(
           await new Promise<void>((resolve) => server.once("listening", resolve));
         const address = server.address();
         assert.ok(address && typeof address !== "string");
-        const base = `http://127.0.0.1:${address.port}/tables/`;
+        const origin = `http://127.0.0.1:${address.port}`;
+        const ready = await fetch(`${origin}/health/ready`, { signal: AbortSignal.timeout(8_000) });
+        assert.equal(ready.status, 200);
+        assert.deepEqual(await ready.json(), { ok: true });
 
         const [table, anotherTable] = await db.insert(shopTables).values([
           { name: "Independent checkout", qrToken: newToken(), orderLimit: 2 },
@@ -208,7 +218,7 @@ test(
         await db.insert(menuItemOptionGroups).values({ menuItemId: item.id, optionGroupId: group.id });
 
         async function http(path: string, body?: object, token = table.qrToken) {
-          const res = await fetch(`${base}${path}`, {
+          const res = await fetch(`${origin}/tables/${path}`, {
             method: body ? "POST" : "GET",
             headers: { "Content-Type": "application/json", "X-Table-Token": token },
             body: body ? JSON.stringify(body) : undefined,
@@ -342,8 +352,19 @@ test(
         }
 
         const otherVisit = await http("open", { token: anotherTable.qrToken });
-        const otherDraft = { ...draft, sessionId: otherVisit.body.data.session.id };
+        assert.equal(otherVisit.status, 200);
+        const otherDraft = {
+          sessionId: otherVisit.body.data.session.id,
+          items: Array.from({ length: 50 }, (_, index) => ({
+            ...draft.items[0],
+            quantity: 1,
+            note: `${index + 1}: `.padEnd(500, "界"),
+          })),
+        };
         const otherReview = await http("checkout/review", otherDraft, anotherTable.qrToken);
+        assert.equal(otherReview.status, 200);
+        assert.equal(otherReview.body.data.items.length, 50);
+        assert.equal(otherReview.body.data.totals.total, "6750.00");
         const retry = {
           ...committed, ...otherDraft, reviewToken: otherReview.body.data.reviewToken,
         };
@@ -354,6 +375,10 @@ test(
         assert.deepEqual(retryResults.map(({ status }) => status).sort(), [200, 201]);
         assert.deepEqual(retryResults[0].body.data, retryResults[1].body.data);
         assert.notEqual(retryResults[0].body.data.order.id, order.id);
+        assert.equal(retryResults[0].body.data.order.items.length, 50);
+        assert.ok(retryResults[0].body.data.order.items.some(
+          (line: { note: string }) => line.note === otherDraft.items[49].note,
+        ));
       },
     );
 

@@ -433,9 +433,10 @@ Apply `drizzle/0008_checkout_attempts.sql` with `npm run db:migrate` before
 serving checkout. The shared-cart routes and `POST /tables/orders` have been
 retired; use `POST /tables/checkout` for placement.
 Run migrations against the same database used by the target API, using
-`MIGRATION_DATABASE_URL` with the database owner. Verify the runtime role can
-read and insert checkout attempts. `/health/ready` checks connectivity only;
-it can return `200` even if the checkout migration is missing.
+`MIGRATION_DATABASE_URL` with the database owner. `/health/ready` returns
+`503` if PostgreSQL is unreachable, if the checkout attempt table or one of
+its required columns is missing, or if the runtime role lacks `SELECT` or
+`INSERT` on that table. Apply all pending migrations before serving traffic.
 
 1. Open with `POST /tables/open` and `{ "token": "…" }`. To resume, send the
    token and remembered `sessionId` to `POST /tables/resume`. The browser
@@ -466,9 +467,10 @@ Example review body:
 
 Send 1–50 lines, each with quantity 1–99 and an optional note (up to 500
 characters) and option IDs. Line order is preserved; option IDs are treated
-as a set. Placement checks the QR, exact live visit, ordering network,
-store hours, selected menu and price, first-order confirmation, and the
-visit-wide order limit. Changed prices or a changed draft give
+as a set. Review and placement accept up to 192 KiB of JSON; configure any
+reverse proxy to allow that size on both paths. Placement checks the QR, exact
+live visit, ordering network, store hours, selected menu and price, first-order
+confirmation, and the visit-wide order limit. Changed prices or a changed draft give
 `409 CHECKOUT_REVIEW_REQUIRED`; unavailable items and invalid selections
 return their own errors. Review again before submitting changed details.
 Order list, cancellation, and realtime requests are scoped to `sessionId`.

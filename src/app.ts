@@ -14,6 +14,7 @@ import errorHandler from "./middlewares/errorHandler.ts";
 import notFound from "./middlewares/notFound.ts";
 import { noStore } from "./middlewares/noStore.ts";
 import { requireOrderingNetwork } from "./middlewares/requireOrderingNetwork.ts";
+import checkoutRoute from "./routes/orders/checkout.ts";
 import { verifyJwt } from "./middlewares/verifyJwt.ts";
 
 import loginRoute from "./routes/auth/login.ts";
@@ -32,7 +33,6 @@ import { handlePublicMenu } from "./controllers/menuItems/public.ts";
 import adminTablesRoute from "./routes/tables/admin.ts";
 import staffTablesRoute from "./routes/tables/staff.ts";
 import publicTablesRoute from "./routes/tables/public.ts";
-import publicCartRoute from "./routes/cart/public.ts";
 import adminSettingsRoute from "./routes/settings/admin.ts";
 import orderingNetworkRoute from "./routes/settings/orderingNetwork.ts";
 import adminStoreHoursRoute from "./routes/storeHours/admin.ts";
@@ -97,10 +97,11 @@ app.use("/auth/invite", inviteRoute);
 // verifyJwt. Customers never log in.
 app.get("/menu", handlePublicMenu);
 app.get("/store/status", getPublicStoreStatus);
-app.use("/tables/cart", requireOrderingNetwork, publicCartRoute);
-app.use("/tables/orders", requireOrderingNetwork, publicOrdersRoute);
+app.use("/tables/orders", publicOrdersRoute);
+app.use("/tables/checkout", checkoutRoute);
 app.post(["/tables/open", "/tables/resume"], requireOrderingNetwork);
 app.use("/tables", publicTablesRoute);
+app.use("/tables", notFound);
 
 app.use(verifyJwt);
 

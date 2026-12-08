@@ -357,12 +357,11 @@ Import `postman/Enjoyer-tables.postman_collection.json`, set local `email`,
 for the remaining requests. Run requests individually: the collection includes
 deactivation and reactivation checks. Tokens and credentials should stay local.
 
-## Store settings, hours, table sessions and the shared cart
+## Store settings, hours, and table sessions
 
-Migration `0005_sessions_carts_settings.sql` adds `settings`, `store_hours`,
-`holiday_overrides`, `table_sessions`, `carts`, `cart_items` and
-`cart_item_options`. It is applied to the configured database. Run
-`npm run db:migrate` when setting up another database.
+Run `npm run db:migrate` when setting up or updating a database. Migration
+`0009_remove_shared_carts.sql` drops the three legacy shared-cart tables;
+placed orders, visits, and checkout attempt receipts are kept.
 
 ### Settings
 
@@ -401,81 +400,24 @@ are treated as closed.
 `GET /store/status` is public and returns `isOpen`, `configured`, `timezone`,
 `localDate`, `localTime`, today’s effective hours, `closesAt`, `nextOpen` and a
 seven-day `week` beginning today. `closesAt`/`nextOpen` are ISO-8601 UTC
-instants; the frontend formats them in shop-local time. Store hours are not yet
-enforced when editing or reading a cart: order placement will reject a closed
-store.
+instants; the frontend formats them in shop-local time. Placement rejects a
+closed store. Local drafts can still be edited without contacting the API.
 
-### Opening a table and the shared cart
+### Opening and resuming a table visit
 
-| Method | Path | Authentication / purpose |
+| Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `/tables/open` | Public: `{ "token": "QR_TOKEN" }`; create or reuse the session and cart |
-| POST | `/tables/resume` | Public: `{ "token": "QR_TOKEN", "sessionId": "UUID" }`; resume that exact visit only |
-| GET | `/tables/cart` | `X-Table-Token`: current cart with current prices |
-| POST | `/tables/cart/items` | Add a line; body requires `cartId` and `version` |
-| PATCH | `/tables/cart/items/:id` | Edit quantity, note or options; body requires `cartId` and `version` |
-| DELETE | `/tables/cart/items/:id?cartId=UUID&version=N` | Remove one line |
-| DELETE | `/tables/cart?cartId=UUID&version=N` | Clear the cart |
+| POST | `/tables/open` | Body: `{ "token": "QR_TOKEN" }`; creates or reuses a live visit |
+| POST | `/tables/resume` | Body: `{ "token": "QR_TOKEN", "sessionId": "UUID" }`; resumes that exact visit |
 
-`POST /tables/open` returns the table, the provisional session
-(`status: "pending"`) and its empty or existing cart. Scanning again reuses the
-current non-closed session. A session idle longer than `idleTimeoutMinutes` is
-closed first, so the next customers get a fresh cart. The maintenance loop
-job also closes idle sessions; cart mutations enforce the timeout inline as a
-race guard. The session becomes `open` only when staff confirm the first order
-in a later phase.
+Opening returns the table and visit. A new session starts as `pending` and
+becomes `open` when staff confirm its first order. Opening closes an idle
+session before starting another; resuming only accepts the remembered active
+visit and returns `409 TABLE_SESSION_REQUIRED` if it has ended or been replaced.
+An invalid or inactive QR returns `404 INVALID_TABLE_QR`.
 
-`POST /tables/resume` is the same-tab refresh path. It locks the table and
-session, then returns the visit only when the live session still matches the
-supplied `sessionId` and has not exceeded the idle timeout. It never creates a
-session, joins the table's current one, or closes an expired one; any mismatch
-returns 409 `TABLE_SESSION_REQUIRED`. A visit replaced while the page was closed
-therefore cannot be adopted silently.
-
-Cart requests send the printed QR token in `X-Table-Token`, never in the URL.
-CORS allows that header for the customer frontend. A malformed, unknown or
-inactive token returns 404 `INVALID_TABLE_QR`; inactive tables are rejected
-before any session work. A valid table with no live session returns 409
-`TABLE_SESSION_REQUIRED`; the customer must scan/open again.
-
-Every mutation includes the cart `id` (sent as `cartId`) and `version` it last saw.
-The ID is an identity check, not a credential. Mutations lock the session then
-the cart and compare both values before changing anything. If the cart belongs
-to a different visit, the API returns 409 `TABLE_SESSION_REQUIRED` without
-returning the replacement cart. A stale version on the same cart returns 409
-`CART_VERSION_CONFLICT` with the latest cart in `data` for review. Successful
-writes bump the version and update the session’s `lastActivityAt`. Cart views
-read the version, lines and options from a single database snapshot.
-
-Example add body:
-
-```json
-{
-  "menuItemId": 3,
-  "quantity": 2,
-  "optionIds": [5],
-  "note": "no sugar",
-  "cartId": "22222222-2222-4222-8222-222222222222",
-  "version": 0
-}
-```
-
-Adds merge identical item + note + option-set lines and cap each line at 99.
-Option groups are validated server-side against the item’s assigned groups:
-missing selections, too many selections, foreign options and unavailable
-options are rejected. Menu-item and option prices are read at request time; the
-cart stores no price snapshot. Responses include `unitPrice`, `lineTotal`,
-`itemCount`, `subtotal` and `total`, all computed in integer centavos and
-returned as exact two-decimal PHP strings. Hiding an item makes it
-unorderable; sold-out items return 409 `MENU_ITEM_UNAVAILABLE`. Cart lines can
-still be removed when an item becomes unavailable.
-
-Import
-`postman/Enjoyer-sessions-cart.postman_collection.json` to test settings,
-hours, table opening and cart versioning. Set local `email`, `password`,
-`origin`, `tableToken`, `menuItemId` and (optionally) `optionId`, then run the
-login and open requests first; the collection captures `accessToken`,
-`cartVersion` and `cartItemId`.
+Import `postman/Enjoyer-sessions.postman_collection.json` to exercise settings,
+hours, and table opening. Run its requests individually against local test data.
 
 ## Orders: placement, confirmation and lifecycle
 
@@ -484,6 +426,68 @@ snapshot and daily order-number counter tables. Apply it with
 `npm run db:migrate` before deploying this version.
 
 ### Customer orders
+
+#### Checkout from a local draft
+
+Apply `drizzle/0008_checkout_attempts.sql` with `npm run db:migrate` before
+serving checkout. The shared-cart routes and `POST /tables/orders` have been
+retired; use `POST /tables/checkout` for placement.
+Run migrations against the same database used by the target API, using
+`MIGRATION_DATABASE_URL` with the database owner. Verify the runtime role can
+read and insert checkout attempts. `/health/ready` checks connectivity only;
+it can return `200` even if the checkout migration is missing.
+
+1. Open with `POST /tables/open` and `{ "token": "…" }`. To resume, send the
+   token and remembered `sessionId` to `POST /tables/resume`. The browser
+   keeps its draft locally for that visit.
+2. Send the draft to `POST /tables/checkout/review` with `X-Table-Token`.
+   `data.items` shows current base prices, selected add-ons and line totals;
+   `data.totals` is in PHP, and `data.reviewToken` binds those details to the
+   exact visit and draft. Reviewing neither reserves items nor takes an order
+   slot.
+3. After review, send the same `sessionId` and `items`, plus `reviewToken`,
+   `customerName`, and a fresh UUIDv4 `requestId` to `POST /tables/checkout`
+   with the same header. A successful `201` contains `data.order` and
+   `data.summary` (`orderLimit`, `ordersUsed`, and `ordersRemaining`).
+   `data.order.id` is the order identifier for tracking and cancellation;
+   `requestId` is only the checkout retry key. The receipt omits the cart
+   and the staff-only name.
+
+Example review body:
+
+```json
+{
+  "sessionId": "11111111-1111-4111-8111-111111111111",
+  "items": [
+    { "menuItemId": 7, "quantity": 2, "optionIds": [11, 13], "note": "Less ice" }
+  ]
+}
+```
+
+Send 1–50 lines, each with quantity 1–99 and an optional note (up to 500
+characters) and option IDs. Line order is preserved; option IDs are treated
+as a set. Placement checks the QR, exact live visit, ordering network,
+store hours, selected menu and price, first-order confirmation, and the
+visit-wide order limit. Changed prices or a changed draft give
+`409 CHECKOUT_REVIEW_REQUIRED`; unavailable items and invalid selections
+return their own errors. Review again before submitting changed details.
+Order list, cancellation, and realtime requests are scoped to `sessionId`.
+All phones in the visit share one first-order confirmation gate and order limit.
+The required `customerName` is a trimmed, single-line name of up to 48 characters
+and is visible only to authorized staff.
+
+**Uncertain submissions:** Keep the original request ID and body until the
+outcome is known. While the same visit is accessible, an identical retry
+returns `200` with the original receipt, even if staff have since changed
+the order status. Reusing a committed ID with different content returns
+`409 CHECKOUT_REQUEST_CONFLICT`. Alternatively, send `{ "sessionId": "…",
+"requestId": "…" }` to `POST /tables/checkout/resolve` with `X-Table-Token`.
+Resolution returns the original receipt if the order committed. Otherwise,
+it atomically seals the ID and returns `409 ORDER_ATTEMPT_CLOSED`; even a
+delayed copy cannot place an order with that ID. Use a new ID for another
+submission only after a definitive result. An expired or replaced visit
+returns `TABLE_SESSION_REQUIRED`, which does not say whether an earlier
+attempt placed an order.
 
 #### Optional ordering-network restriction
 
@@ -510,39 +514,21 @@ physical presence or a Wi-Fi SSID check. Shared ISP egress or per-device IPv6
 addresses may make it unsuitable for the deployment.
 
 Public menu, store hours, and QR resolution remain available. Outside the
-approved network, opening/resuming a visit, cart and order access (including
-cancellation), and table realtime access return `403 ORDERING_NETWORK_REQUIRED`.
+approved network, opening/resuming a visit, checkout and order access
+(including cancellation), and table realtime access return
+`403 ORDERING_NETWORK_REQUIRED` for a valid current visit.
 Store-hours rules still apply separately. Realtime connections share a policy
 read with a one-second cache per API process, invalidated on local changes;
 ordinary requests check against a fresh read. The setting uses the existing
 `settings` table; there is no additional database migration for this feature.
 
-All customer endpoints use the printed QR credential in `X-Table-Token` and
-are scoped to the table's current session:
+Order tracking and cancellation use the printed QR credential in
+`X-Table-Token` and require the exact current session:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `/tables/orders` | Submit an explicitly reviewed cart with `cartId`, `version`, `requestId`, `total`, `reviewFingerprint` and `customerName`, or resolve an existing attempt |
 | GET | `/tables/orders?sessionId=UUID` | List this visit's orders, total and remaining limit |
 | POST | `/tables/orders/:id/cancel?sessionId=UUID` | Cancel an order while Pending confirmation or Received |
-
-Send the reviewed cart UUID as `cartId`, its `version`, its exact two-decimal
-`total` string, its `reviewFingerprint` from the cart response and a fresh
-UUIDv4 as `requestId`. New placements also require `customerName`: a trimmed,
-single-line first name or nickname of at most 48 characters. Migration
-`0007_order_customer_name.sql` adds the field for staff handoff; legacy orders
-retain a null name. QR-scoped responses omit it. Placement checks the cart identity and version under
-lock and rejects changes to the reviewed lines even if the version and total
-are unchanged. Repeating a committed request ID in the same visit
-returns the original order with HTTP 200 without clearing or changing the
-cart again; a new order returns HTTP 201. If a response is lost, check the
-visit's order list for an order whose `id` equals `requestId` before offering
-a retry with the same body. If the revision can no longer be retried, send the
-same cart and request fields with `resolveOnly: true`, without `customerName`.
-It returns the existing receipt or
-`409 ORDER_ATTEMPT_CLOSED`; in the latter case, the reviewed version can no
-longer be used to place the order. Resolution never places an order or removes
-cart items. A replacement visit never accepts the old cart ID.
 
 Customer clients send the remembered `sessionId` on list and cancellation
 requests in addition to the QR header. If it no longer matches the active visit,
@@ -551,15 +537,10 @@ Closed or idle-expired visits cannot list or cancel orders. Cancellation does
 not restore items to the cart; cancelled and rejected orders remain visible for
 the visit but do not count toward its total or limit.
 
-Placement also checks store hours, cart emptiness, table order limit,
-item/option availability and option-group selection rules.
-It snapshots item and option names/prices, clears the cart and increments the
-cart version atomically. A provisional session's first order is
-`pending_confirmation`; after Staff confirms it, the session opens and later
-orders start as `received`. A pending first order counts toward the limit, and
-the customer must wait for confirmation before placing another. Rejected or
-expired orders do not count, and a subsequent order in that still-pending
-session requires confirmation again.
+The first order in a provisional session is `pending_confirmation`.
+Once staff confirm it, the session opens and later orders start as `received`.
+A pending first order counts toward the limit and must be confirmed before
+another can be placed. Rejected or expired orders do not count.
 
 Order numbers are `YYYYMMDD-NNN`, using the shop-local calendar day
 (`Asia/Manila`) and an atomically allocated daily counter. API timestamps are
@@ -641,7 +622,7 @@ Example data frame:
 
 ```text
 event: change
-data: {"revision":"<opaque hash>","resources":{"orders":"...","tables":"...","menu":"...","store":"...","cart":"..."},"changed":["cart"],"scope":{"kind":"table","tableId":1,"sessionId":"..."},"pollIntervalMs":5000}
+data: {"revision":"<opaque hash>","resources":{"orders":"...","tables":"...","menu":"...","store":"..."},"changed":["orders"],"scope":{"kind":"table","tableId":1,"sessionId":"..."},"pollIntervalMs":5000}
 
 ```
 
@@ -649,15 +630,14 @@ Resource invalidations tell the frontend which existing GETs to refetch:
 
 | Changed resource | Customer refresh | Staff refresh |
 | --- | --- | --- |
-| `cart` | `/tables/cart` | Not sent to staff |
 | `orders` | `/tables/orders` | `/staff/orders` and `/staff/tables/overview`; open order/table details |
 | `tables` | `/tables/orders` and table context | Table overview, board table labels, open table details |
-| `menu` | `/menu` **and** `/tables/cart` (live prices/availability) | Menu/sold-out controls |
+| `menu` | `/menu`; the app checks its local draft against current prices and availability | Menu/sold-out controls |
 | `store` | `/store/status` | Settings/hours if displayed |
 
 Store invalidation includes minute boundaries, so open/closed hours refresh
 without a database edit. Customer fingerprints are scoped to the original
-session; they include no other table's cart or orders. Staff access and JWT
+session; they include no other table's orders. Staff access and JWT
 expiry, customer QR validity and session lifetime are rechecked before each
 data delivery. Closed sessions cannot roll over to a later visit on reconnect.
 Slow readers are disconnected rather than accumulating response buffers.

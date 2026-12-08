@@ -22,3 +22,5 @@ pool.on("error", (err) => {
 });
 
 export const db = drizzle(pool, { schema });
+export type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+export type DbReader = Pick<DbTransaction, "select">;

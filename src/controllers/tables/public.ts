@@ -1,13 +1,13 @@
 import { and, eq, ne } from "drizzle-orm";
 import type { Request, Response } from "express";
 import { db } from "../../db/index.ts";
-import { carts, shopTables, tableSessions } from "../../db/schema.ts";
+import { shopTables, tableSessions } from "../../db/schema.ts";
 import type { TableSession } from "../../db/schema.ts";
 import { CURRENCY } from "../../configs/currency.ts";
-import { cartViewFrom, loadCartView } from "../../lib/cart.ts";
 import { readShopSettings } from "../../lib/settings.ts";
 import { idleCutoff } from "../../lib/tableSessions.ts";
 import { isWellFormedToken } from "../../lib/tokens.ts";
+import type { OpenTableInput, ResumeTableInput } from "../../validators/tables.ts";
 
 const invalidTable = (res: Response) =>
   res.status(404).json({
@@ -40,12 +40,12 @@ export const resolveTable = async (req: Request, res: Response) => {
   });
 };
 
-// Creates (or reuses) the provisional session and shared cart for a scan. The
+// Creates (or reuses) the provisional session for a scan. The
 // table row lock serializes simultaneous scans, so the partial unique index is
 // never hit by normal traffic. A session idle longer than the configured
-// timeout is closed first so the next customers get a fresh cart.
+// timeout is closed before a new visit starts.
 export const openTable = async (req: Request, res: Response) => {
-  const { token } = req.body as { token: string };
+  const { token } = req.body as OpenTableInput;
   if (!isWellFormedToken(token)) return invalidTable(res);
 
   const settings = await readShopSettings();
@@ -63,7 +63,7 @@ export const openTable = async (req: Request, res: Response) => {
       .from(shopTables)
       .where(eq(shopTables.qrToken, token))
       .limit(1)
-      .for("update");
+      .for("no key update");
     if (!table?.active) return { kind: "invalid" as const };
 
     let session: TableSession | undefined;
@@ -90,7 +90,6 @@ export const openTable = async (req: Request, res: Response) => {
           closedByUserId: null,
         })
         .where(eq(tableSessions.id, session.id));
-      await tx.delete(carts).where(eq(carts.tableSessionId, session.id));
       session = undefined;
     }
 
@@ -99,7 +98,6 @@ export const openTable = async (req: Request, res: Response) => {
         .insert(tableSessions)
         .values({ tableId: table.id, lastActivityAt: now })
         .returning();
-      await tx.insert(carts).values({ tableSessionId: session.id });
       created = true;
     } else {
       [session] = await tx
@@ -109,22 +107,10 @@ export const openTable = async (req: Request, res: Response) => {
         .returning();
     }
 
-    let [cart] = await tx
-      .select()
-      .from(carts)
-      .where(eq(carts.tableSessionId, session.id))
-      .limit(1);
-    if (!cart)
-      [cart] = await tx
-        .insert(carts)
-        .values({ tableSessionId: session.id })
-        .returning();
-
     return {
       kind: "ok" as const,
       table,
       session,
-      cart,
       created,
     };
   });
@@ -146,7 +132,6 @@ export const openTable = async (req: Request, res: Response) => {
         startedAt: result.session.startedAt,
         lastActivityAt: result.session.lastActivityAt,
       },
-      cart: await loadCartView(result.cart.id),
       created: result.created,
     },
   });
@@ -158,10 +143,7 @@ export const openTable = async (req: Request, res: Response) => {
 // remembered ID. A replacement or expired visit therefore returns
 // TABLE_SESSION_REQUIRED instead of being joined silently.
 export const resumeTable = async (req: Request, res: Response) => {
-  const { token, sessionId } = req.body as {
-    token: string;
-    sessionId: string;
-  };
+  const { token, sessionId } = req.body as ResumeTableInput;
   if (!isWellFormedToken(token)) return invalidTable(res);
 
   const settings = await readShopSettings();
@@ -179,7 +161,7 @@ export const resumeTable = async (req: Request, res: Response) => {
       .from(shopTables)
       .where(eq(shopTables.qrToken, token))
       .limit(1)
-      .for("update");
+      .for("no key update");
     if (!table?.active) return { kind: "invalid" as const };
 
     const [session] = await tx
@@ -200,14 +182,6 @@ export const resumeTable = async (req: Request, res: Response) => {
     )
       return { kind: "ended" as const };
 
-    const [cart] = await tx
-      .select()
-      .from(carts)
-      .where(eq(carts.tableSessionId, session.id))
-      .limit(1)
-      .for("update");
-    if (!cart) return { kind: "ended" as const };
-
     const [updated] = await tx
       .update(tableSessions)
       .set({ lastActivityAt: now })
@@ -219,7 +193,6 @@ export const resumeTable = async (req: Request, res: Response) => {
       kind: "ok" as const,
       table,
       session: updated,
-      cart: await cartViewFrom(tx, cart),
     };
   });
 
@@ -248,7 +221,6 @@ export const resumeTable = async (req: Request, res: Response) => {
         startedAt: result.session.startedAt,
         lastActivityAt: result.session.lastActivityAt,
       },
-      cart: result.cart,
     },
   });
 };

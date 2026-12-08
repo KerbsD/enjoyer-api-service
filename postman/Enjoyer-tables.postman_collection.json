@@ -299,7 +299,7 @@
           }
         ],
         "url": "{{baseUrl}}/admin/tables/{{tableId}}",
-        "description": "Sets the per-session limit for the future ordering flow; there is no cart/order API yet.",
+        "description": "Sets the order limit shared by all phones in a table visit.",
         "body": {
           "mode": "raw",
           "raw": "{\n  \"orderLimit\": {{orderLimit}}\n}",

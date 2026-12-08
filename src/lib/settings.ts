@@ -1,6 +1,7 @@
 import { inArray } from "drizzle-orm";
 import { db } from "../db/index.ts";
 import { settings } from "../db/schema.ts";
+import type { DbReader } from "../db/index.ts";
 
 // Product defaults from specs.md section 6. The migration seeds these rows, but
 // reads fall back to the same values so a manually deleted row cannot take the
@@ -37,8 +38,8 @@ export const isValidTimeZone = (value: string): boolean => {
   }
 };
 
-export const readShopSettings = async (): Promise<ShopSettings> => {
-  const rows = await db
+export const readShopSettings = async (executor: DbReader = db): Promise<ShopSettings> => {
+  const rows = await executor
     .select({ key: settings.key, value: settings.value })
     .from(settings)
     .where(inArray(settings.key, [...SETTING_KEYS]));

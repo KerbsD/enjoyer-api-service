@@ -7,7 +7,7 @@ import { z } from "zod";
 import { env } from "../configs/env.ts";
 import { db } from "../db/index.ts";
 import { settings } from "../db/schema.ts";
-import type { DbReader } from "./cart.ts";
+import type { DbReader } from "../db/index.ts";
 import { isWellFormedToken, sha256 } from "./tokens.ts";
 
 const KEY = "ordering_network";

@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { db } from "../../db/index.ts";
-import { carts, shopTables, tableSessions, users } from "../../db/schema.ts";
+import { shopTables, tableSessions, users } from "../../db/schema.ts";
 import { can } from "../permissions.ts";
 import { readShopSettings } from "../settings.ts";
 import { idleCutoff } from "../tableSessions.ts";
@@ -44,11 +44,9 @@ export const tableAccess = (
         token: shopTables.qrToken,
         status: tableSessions.status,
         lastActivityAt: tableSessions.lastActivityAt,
-        cartId: carts.id,
       })
       .from(tableSessions)
       .innerJoin(shopTables, eq(tableSessions.tableId, shopTables.id))
-      .leftJoin(carts, eq(carts.tableSessionId, tableSessions.id))
       .where(
         and(
           eq(tableSessions.id, sessionId),
@@ -63,7 +61,7 @@ export const tableAccess = (
         code: "INVALID_TABLE_QR",
         message: "This table QR code is no longer active.",
       };
-    if (row.status === "closed" || !row.cartId) return invalidSession();
+    if (row.status === "closed") return invalidSession();
     const settings = await readShopSettings();
     if (row.lastActivityAt < idleCutoff(settings, new Date()))
       return invalidSession();

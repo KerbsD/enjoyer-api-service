@@ -1,14 +1,13 @@
 import { and, eq, ne } from "drizzle-orm";
 import type { Request, RequestHandler, Response } from "express";
 import { db } from "../db/index.ts";
-import { carts, shopTables, tableSessions } from "../db/schema.ts";
-import type { Cart, TableSession } from "../db/schema.ts";
+import { shopTables, tableSessions } from "../db/schema.ts";
+import type { TableSession } from "../db/schema.ts";
 import { isWellFormedToken } from "../lib/tokens.ts";
 
 export type TableSessionContext = {
   table: { id: number; name: string; orderLimit: number };
   session: TableSession;
-  cart: Cart;
 };
 
 export const getTableSessionContext = (
@@ -30,7 +29,7 @@ const sessionRequired = (res: Response) =>
     message: "Scan the table QR code again to start or join this table.",
   });
 
-// Public cart authentication: the printed QR token is the only credential.
+// The printed QR token is the only customer credential.
 // It is sent in X-Table-Token, never in a URL, so it stays out of request logs.
 export const requireTableSession: RequestHandler = async (
   req: Request,
@@ -64,17 +63,9 @@ export const requireTableSession: RequestHandler = async (
     .limit(1);
   if (!session) return sessionRequired(res);
 
-  const [cart] = await db
-    .select()
-    .from(carts)
-    .where(eq(carts.tableSessionId, session.id))
-    .limit(1);
-  if (!cart) return sessionRequired(res);
-
   res.locals.tableSession = {
     table: { id: table.id, name: table.name, orderLimit: table.orderLimit },
     session,
-    cart,
   } satisfies TableSessionContext;
   next();
 };

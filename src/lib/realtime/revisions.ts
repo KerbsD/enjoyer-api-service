@@ -3,7 +3,7 @@ import { sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import { db } from "../../db/index.ts";
 import {
-  carts, categories, holidayOverrides, menuItemOptionGroups, menuItems,
+  categories, holidayOverrides, menuItemOptionGroups, menuItems,
   menuOptionGroups, menuOptions, orders, settings, shopTables, storeHours,
   tableSessions,
 } from "../../db/schema.ts";
@@ -43,9 +43,6 @@ export const revisionQuery = (scope: RealtimeScope): SQL => {
     ${fingerprint(sql`${holidayOverrides}`, sql`${holidayOverrides.id}`)},
     to_char(current_timestamp at time zone 'Asia/Manila', 'YYYY-MM-DD HH24:MI')
   )`;
-  // Cart edits and placement bump version in the same transaction as lines.
-  // Menu is a separate dependency: changing prices/availability also requires
-  // a cart refresh even when its own version has not changed.
   return sql`select
     ${fingerprint(sql`${orders}`, sql`${orders.id}`, orderWhere)} as orders,
     md5(concat(
@@ -54,7 +51,6 @@ export const revisionQuery = (scope: RealtimeScope): SQL => {
     )) as tables,
     md5(${menu}) as menu,
     md5(${store}) as store
-    ${scoped ? sql`, ${fingerprint(sql`${carts}`, sql`${carts.id}`, sql`${carts.tableSessionId} = ${scope.sessionId}`)} as cart` : sql``}
   `;
 };
 

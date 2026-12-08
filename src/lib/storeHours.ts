@@ -268,8 +268,9 @@ export const resolveStoreStatus = (input: {
 export const getStoreStatus = async (
   now = new Date(),
   settings?: ShopSettings,
+  executor: Pick<typeof db, "select"> = db,
 ): Promise<StoreStatus> => {
-  const shopSettings = settings ?? (await readShopSettings());
+  const shopSettings = settings ?? (await readShopSettings(executor));
   const local = zonedParts(now, shopSettings.shopTimezone);
   const today: LocalDate = {
     year: local.year,
@@ -280,7 +281,7 @@ export const getStoreStatus = async (
   const to = dateString(addDays(today, DAY_SCAN_LIMIT - 1));
 
   const [weekly, holidays] = await Promise.all([
-    db
+    executor
       .select({
         dayOfWeek: storeHours.dayOfWeek,
         openTime: storeHours.openTime,
@@ -289,7 +290,7 @@ export const getStoreStatus = async (
       })
       .from(storeHours)
       .orderBy(asc(storeHours.dayOfWeek)),
-    db
+    executor
       .select({
         date: holidayOverrides.date,
         openTime: holidayOverrides.openTime,

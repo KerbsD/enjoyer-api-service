@@ -1,10 +1,10 @@
 import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { Request, Response } from "express";
 import { db } from "../../db/index.ts";
-import { carts, orders, shopTables, tableSessions } from "../../db/schema.ts";
+import { orders, shopTables, tableSessions } from "../../db/schema.ts";
 import { CURRENCY } from "../../configs/currency.ts";
 import { parseUuid } from "../../lib/helpers.ts";
-import type { DbTransaction } from "../../lib/cart.ts";
+import type { DbTransaction } from "../../db/index.ts";
 import {
   findOrders,
   loadOrderView,
@@ -427,11 +427,6 @@ export const listTableOverview = async (_req: Request, res: Response) => {
       .from(orders)
       .where(eq(orders.tableSessionId, session.id));
     const unpaid = await unpaidTotalsForSession(db, session.id);
-    const [cart] = await db
-      .select({ id: carts.id })
-      .from(carts)
-      .where(eq(carts.tableSessionId, session.id))
-      .limit(1);
 
     return {
       table: { id: table.id, name: table.name },
@@ -443,7 +438,6 @@ export const listTableOverview = async (_req: Request, res: Response) => {
         startedAt: session.startedAt?.toISOString() ?? null,
         lastActivityAt: session.lastActivityAt.toISOString(),
       },
-      cartId: cart?.id ?? null,
       ordersUsed: counts?.ordersUsed ?? 0,
       ordersRemaining: Math.max(0, table.orderLimit - (counts?.ordersUsed ?? 0)),
       unpaidOrderCount: unpaid.orderCount,
@@ -524,7 +518,7 @@ export const closeTable = async (req: Request, res: Response) => {
   const now = new Date();
 
   const result = await db.transaction(async (tx) => {
-    const [table] = await tx.select({ id: shopTables.id }).from(shopTables).where(eq(shopTables.id, tableId)).limit(1).for("update");
+    const [table] = await tx.select({ id: shopTables.id }).from(shopTables).where(eq(shopTables.id, tableId)).limit(1).for("no key update");
     if (!table) return { kind: "table-not-found" as const };
     const [session] = await tx.select().from(tableSessions).where(and(eq(tableSessions.tableId, tableId), notInArray(tableSessions.status, ["closed"]))).limit(1).for("update");
     if (!session) return { kind: "no-session" as const };
@@ -533,7 +527,6 @@ export const closeTable = async (req: Request, res: Response) => {
       return { kind: "unpaid" as const, unpaid };
 
     await tx.update(tableSessions).set({ status: "closed", closedAt: now, closedBy: "staff", closedByUserId: user.id }).where(eq(tableSessions.id, session.id));
-    await tx.delete(carts).where(eq(carts.tableSessionId, session.id));
     return { kind: "closed" as const, sessionId: session.id, unpaid };
   });
 

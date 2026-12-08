@@ -14,7 +14,7 @@ import type {
   PaymentMethod,
   PaymentStatus,
 } from "../db/schema.ts";
-import type { DbReader, DbTransaction } from "./cart.ts";
+import type { DbReader, DbTransaction } from "../db/index.ts";
 import { fromCents, toCents } from "./money.ts";
 import { readShopSettings } from "./settings.ts";
 import { zonedParts } from "./storeHours.ts";
@@ -256,14 +256,17 @@ const hydrateOrders = async (
   });
 };
 
-export const loadOrderView = async (id: string): Promise<OrderView | null> => {
-  const rows = await db
+// The name is for staff handoff, not for other QR holders at the table.
+export const customerOrderView = ({ customerName: _customerName, ...order }: OrderView) => order;
+
+export const loadOrderView = async (id: string, executor: DbReader = db): Promise<OrderView | null> => {
+  const rows = await executor
     .select(orderColumns)
     .from(orders)
     .innerJoin(shopTables, eq(orders.tableId, shopTables.id))
     .where(eq(orders.id, id))
     .limit(1);
-  return (await hydrateOrders(rows))[0] ?? null;
+  return (await hydrateOrders(rows, executor))[0] ?? null;
 };
 
 export const loadSessionOrders = async (

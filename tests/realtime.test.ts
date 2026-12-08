@@ -72,21 +72,18 @@ const { invalidateRealtimeOrderingNetwork, readRealtimeOrderingNetwork } =
 
 const sessionId = "11111111-1111-4111-8111-111111111111";
 const otherSession = "33333333-3333-4333-8333-333333333333";
-const cartId = "22222222-2222-4222-8222-222222222222";
 const token = "A".repeat(43);
 const now = new Date();
 const account = [["staff", true]];
 const table = [[1, "Table 1", 5, true]];
 const session = [[sessionId, 1, "pending", now, null, now, null, null, null]];
-const cart = [[cartId, sessionId, 0, now, now]];
-const liveSession = [[true, token, "pending", now, cartId]];
+const liveSession = [[true, token, "pending", now]];
 const settingRows = [["idle_timeout_minutes", "180"]];
 const resources = {
   orders: "a",
   tables: "b",
   menu: "c",
   store: "d",
-  cart: "e",
 };
 const state: RevisionState = { revision: "a".repeat(64), resources };
 let streamState = state;
@@ -197,19 +194,17 @@ test("customer refreshes use a separate budget and expose Retry-After across ori
     };
   };
 
-  const checkout = await check("/tables/orders", "POST");
+  const checkout = await check("/tables/checkout", "POST");
   assert.equal(checkout.limit, 600);
   for (const [path, method] of [
     ["/menu", "GET"],
     ["/store/status", "GET"],
-    ["/tables/cart", "GET"],
     ["/tables/orders?sessionId=test", "GET"],
     ["/tables/resolve", "POST"],
   ])
     assert.equal((await check(path, method)).limit, 12_000);
   const staff = await check("/staff/orders");
   assert.equal(staff.remaining, checkout.remaining - 1);
-  assert.equal((await check("/tables/cart", "DELETE")).limit, 600);
   assert.equal(
     (await check("/tables/orders/example/cancel", "POST")).limit,
     600,
@@ -235,13 +230,13 @@ async function request(path: string, staff = false) {
 }
 
 test("customer polling is session-bound and never accepts a new visit implicitly", async () => {
-  setup(table, session, cart);
+  setup(table, session);
   const result = await request(
     `/tables/realtime/changes?sessionId=${otherSession}`,
   );
   assert.equal(result.status, 409);
   assert.equal(result.data.code, "TABLE_SESSION_REQUIRED");
-  setup(table, session, cart);
+  setup(table, session);
   assert.equal((await request("/tables/realtime/changes")).status, 400);
   setup([]);
   assert.equal(
@@ -254,7 +249,6 @@ test("polling returns revisions, then 204 for unchanged state with fresh authori
   setup(
     table,
     session,
-    cart,
     liveSession,
     settingRows,
     [resources],
@@ -281,7 +275,6 @@ test("polling returns revisions, then 204 for unchanged state with fresh authori
   setup(
     table,
     session,
-    cart,
     liveSession,
     settingRows,
     [resources],
@@ -298,17 +291,16 @@ test("polling returns revisions, then 204 for unchanged state with fresh authori
   );
 });
 
-test("staff polling requires a current active account and omits cart scope", async () => {
+test("staff polling requires a current active account and returns staff revisions", async () => {
   setup();
   const missing = await fetch(base + "/staff/realtime/changes");
   assert.equal(missing.status, 401);
   setup([["staff", false]]);
   assert.equal((await request("/staff/realtime/changes", true)).status, 401);
-  const { cart: _cart, ...staffResources } = resources;
-  setup(account, [staffResources], [[true, "staff"]]);
+  setup(account, [resources], [[true, "staff"]]);
   const result = await request("/staff/realtime/changes", true);
   assert.equal(result.status, 200);
-  assert.equal(result.data.data.resources.cart, undefined);
+  assert.deepEqual(result.data.data.resources, resources);
   setup(account);
   assert.equal(
     (await request("/staff/realtime/changes?since=invalid", true)).status,
@@ -336,7 +328,7 @@ test("active stream guards reject expired tokens, deactivated QR, closed and idl
     (await staffAccess(1, signAccessToken(1, "staff")).check())?.status,
     401,
   );
-  setup([[false, token, "pending", now, cartId]]);
+  setup([[false, token, "pending", now]]);
   assert.equal(
     (await tableAccess(1, sessionId, token).check())?.code,
     "INVALID_TABLE_QR",
@@ -346,7 +338,7 @@ test("active stream guards reject expired tokens, deactivated QR, closed and idl
     (await tableAccess(1, sessionId, token).check())?.code,
     "TABLE_SESSION_REQUIRED",
   );
-  setup([[true, token, "open", new Date(0), cartId]], settingRows);
+  setup([[true, token, "open", new Date(0)]], settingRows);
   assert.equal((await tableAccess(1, sessionId, token).check())?.status, 409);
   assert.equal(replies.length, 0);
 });

@@ -683,10 +683,7 @@ test("off-network customers can browse but cannot open, resume, read or write a 
   for (const [method, path] of [
     ["POST", "/tables/open"],
     ["POST", "/tables/resume"],
-    ["GET", "/tables/cart"],
-    ["POST", "/tables/cart/items"],
     ["GET", "/tables/orders"],
-    ["POST", "/tables/orders"],
     ["POST", "/tables/orders/test/cancel"],
   ]) {
     setup([[orderingState("192.168.1.40")]]);
@@ -702,6 +699,19 @@ test("off-network customers can browse but cannot open, resume, read or write a 
   setup([[orderingState("127.0.0.1")]]);
   const local = await request("POST", "/tables/open", {});
   assert.equal(local.status, 400); // Reached ordinary route validation.
+});
+
+test("the retired shared cart and placement paths return 404", async () => {
+  setup([]);
+  for (const [method, path] of [
+    ["GET", "/tables/cart"],
+    ["POST", "/tables/cart/items"],
+    ["POST", "/tables/orders"],
+  ]) {
+    const result = await request(method, path, method === "POST" ? {} : undefined);
+    assert.equal(result.status, 404, path);
+  }
+  assert.equal(writes.length, 0);
 });
 
 test("only the owner can enroll a terminal and only its credential can update the IP", async () => {

@@ -12,6 +12,7 @@ import {
   check,
   numeric,
   primaryKey,
+  jsonb,
   date,
   time,
 } from "drizzle-orm/pg-core";
@@ -299,8 +300,8 @@ export const shopTables = pgTable(
 
 export type ShopTable = typeof shopTables.$inferSelect;
 
-// One visit to a physical table. A scan creates a pending session so the shared
-// cart survives refreshes; started_at is set when staff confirm the first order
+// One visit to a physical table. A scan creates a pending session;
+// started_at is set when staff confirm the first order
 // and the session becomes open. Only one non-closed session may exist per table.
 export const tableSessions = pgTable(
   "table_sessions",
@@ -317,7 +318,7 @@ export const tableSessions = pgTable(
     // When the session actually opened (first order confirmed). NULL while
     // pending, and NULL for a provisional session closed with no orders.
     startedAt: timestamp("started_at", { withTimezone: true }),
-    // Updated by new orders, status changes, and cart edits; the idle-timeout
+    // Updated by opening or resuming a visit, orders, and status changes; the idle-timeout
     // job closes sessions whose last activity is older than the setting.
     lastActivityAt: timestamp("last_activity_at", { withTimezone: true })
       .notNull()
@@ -493,95 +494,6 @@ export const menuItemOptionGroups = pgTable(
   (table) => [primaryKey({ columns: [table.menuItemId, table.optionGroupId] })],
 );
 
-// ---------- Shared table carts ----------
-
-// Exactly one cart per table session. The cart row itself is the concurrency
-// boundary: every item mutation bumps version inside the same transaction and
-// clients send the version they last saw. A session close deletes the cart
-// (the session row is kept for history).
-export const carts = pgTable(
-  "carts",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    tableSessionId: uuid("table_session_id")
-      .notNull()
-      .unique()
-      .references(() => tableSessions.id, { onDelete: "cascade" }),
-    version: integer("version").notNull().default(0),
-    createdAt: timestamp("created_at", { withTimezone: true })
-      .notNull()
-      .defaultNow(),
-    updatedAt: timestamp("updated_at", { withTimezone: true })
-      .notNull()
-      .defaultNow()
-      .$onUpdate(() => new Date()),
-  },
-  (table) => [check("carts_version_check", sql`${table.version} >= 0`)],
-);
-
-export type Cart = typeof carts.$inferSelect;
-export type NewCart = typeof carts.$inferInsert;
-
-// A line in the shared cart. Prices are NOT snapshotted here: the cart always
-// shows current menu prices, and the order snapshots them at placement.
-export const cartItems = pgTable(
-  "cart_items",
-  {
-    id: serial("id").primaryKey(),
-    cartId: uuid("cart_id")
-      .notNull()
-      .references(() => carts.id, { onDelete: "cascade" }),
-    menuItemId: integer("menu_item_id")
-      .notNull()
-      .references(() => menuItems.id, { onDelete: "restrict" }),
-    quantity: integer("quantity").notNull().default(1),
-    // Free-text line note (e.g. "no sugar"). The order copies this at placement.
-    note: text("note").notNull().default(""),
-    createdAt: timestamp("created_at", { withTimezone: true })
-      .notNull()
-      .defaultNow(),
-    updatedAt: timestamp("updated_at", { withTimezone: true })
-      .notNull()
-      .defaultNow()
-      .$onUpdate(() => new Date()),
-  },
-  (table) => [
-    check("cart_items_quantity_check", sql`${table.quantity} between 1 and 99`),
-    check(
-      "cart_items_note_length_check",
-      sql`char_length(${table.note}) <= 500`,
-    ),
-    index("cart_items_cart_idx").on(table.cartId, table.id),
-  ],
-);
-
-export type CartItem = typeof cartItems.$inferSelect;
-export type NewCartItem = typeof cartItems.$inferInsert;
-
-// Selected add-ons/options for one cart line. The unique key prevents the same
-// option from being selected twice on the same line.
-export const cartItemOptions = pgTable(
-  "cart_item_options",
-  {
-    id: serial("id").primaryKey(),
-    cartItemId: integer("cart_item_id")
-      .notNull()
-      .references(() => cartItems.id, { onDelete: "cascade" }),
-    optionId: integer("option_id")
-      .notNull()
-      .references(() => menuOptions.id, { onDelete: "restrict" }),
-  },
-  (table) => [
-    uniqueIndex("cart_item_options_unique_idx").on(
-      table.cartItemId,
-      table.optionId,
-    ),
-  ],
-);
-
-export type CartItemOption = typeof cartItemOptions.$inferSelect;
-export type NewCartItemOption = typeof cartItemOptions.$inferInsert;
-
 // ---------- Orders ----------
 
 // The status values from specs.md section 4. "pending_confirmation" only ever
@@ -643,7 +555,7 @@ export const orderNumberCounters = pgTable(
 
 export type OrderNumberCounter = typeof orderNumberCounters.$inferSelect;
 
-// An order is a snapshotted cart. Names and prices are copied onto the lines so
+// An order snapshots the submitted draft. Names and prices are copied onto the lines so
 // later menu edits never change what the customer ordered or what they owe.
 export const orders = pgTable(
   "orders",
@@ -768,7 +680,30 @@ export const orders = pgTable(
 export type Order = typeof orders.$inferSelect;
 export type NewOrder = typeof orders.$inferInsert;
 
-// One snapshot line per cart line. unitPriceSnapshot is the base menu price;
+// A sealed request has no receipt and cannot be placed later. A committed
+// request keeps its original customer receipt even if staff change the order.
+export const checkoutAttempts = pgTable(
+  "checkout_attempts",
+  {
+    tableSessionId: uuid("table_session_id")
+      .notNull()
+      .references(() => tableSessions.id, { onDelete: "cascade" }),
+    requestId: uuid("request_id").notNull(),
+    submissionHash: text("submission_hash"),
+    receipt: jsonb("receipt"),
+  },
+  (table) => [
+    primaryKey({ columns: [table.tableSessionId, table.requestId] }),
+    check(
+      "checkout_attempts_receipt_check",
+      sql`(${table.submissionHash} is null and ${table.receipt} is null)
+        or (${table.submissionHash} is not null and ${table.submissionHash} ~ '^[0-9a-f]{64}$'
+          and ${table.receipt} is not null and jsonb_typeof(${table.receipt}) = 'object')`,
+    ),
+  ],
+);
+
+// One snapshot line per draft line. unitPriceSnapshot is the base menu price;
 // lineTotal includes option deltas multiplied by quantity.
 export const orderItems = pgTable(
   "order_items",

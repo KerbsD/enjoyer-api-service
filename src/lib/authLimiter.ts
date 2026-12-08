@@ -77,7 +77,7 @@ const customerReadLimiter = createLimiter(
 export const apiTrafficLimiter = (req: Request, res: Response, next: NextFunction) => {
   const path = req.path.toLowerCase().replace(/\/$/, "");
   const customerRead = ((req.method === "GET" || req.method === "HEAD") &&
-    ["/menu", "/store/status", "/tables/cart", "/tables/orders"].includes(path)) ||
+    ["/menu", "/store/status", "/tables/orders"].includes(path)) ||
     (req.method === "POST" && path === "/tables/resolve");
   return (customerRead ? customerReadLimiter : globalLimiter)(req, res, next);
 };

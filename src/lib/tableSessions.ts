@@ -1,6 +1,6 @@
 import { and, asc, inArray, lt, ne } from "drizzle-orm";
 import { db } from "../db/index.ts";
-import { carts, tableSessions } from "../db/schema.ts";
+import { tableSessions } from "../db/schema.ts";
 import { readShopSettings } from "./settings.ts";
 import type { ShopSettings } from "./settings.ts";
 
@@ -8,9 +8,8 @@ export const idleCutoff = (settings: ShopSettings, now: Date): Date =>
   new Date(now.getTime() - settings.idleTimeoutMinutes * 60_000);
 
 // Closes every non-closed session whose last activity is older than the
-// configured idle timeout. The cart is discarded with the session; the session
-// row is kept for history. Orders (a later phase) are not touched here: the
-// product decision is that auto-close proceeds even with unpaid orders.
+// configured idle timeout. The session row and orders are kept for history.
+// Auto-close proceeds even with unpaid orders.
 export const closeIdleTableSessions = async (
   now = new Date(),
 ): Promise<number> => {
@@ -42,7 +41,6 @@ export const closeIdleTableSessions = async (
         closedByUserId: null,
       })
       .where(inArray(tableSessions.id, ids));
-    await tx.delete(carts).where(inArray(carts.tableSessionId, ids));
     return ids.length;
   });
 };

@@ -6,6 +6,7 @@ import { Pool } from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { eq } from "drizzle-orm";
 import bcrypt from "bcrypt";
+import express from "express";
 import type { Request, Response } from "express";
 
 // Explicit opt-in only; NEVER fall back to the app's DATABASE_URL. Each run
@@ -131,7 +132,7 @@ test(
       await import("../../src/controllers/tables/public.ts");
     const passwordHash = await bcrypt.hash("Integration test password 123!", 4);
     let identity = 0;
-    async function user(role: "owner" | "staff" = "staff") {
+    async function user(role: "owner" | "manager" | "staff" = "staff") {
       const [row] = await db
         .insert(users)
         .values({
@@ -163,93 +164,196 @@ test(
     const fingerprint = { ip: "192.0.2.1", userAgent: "IntegrationBrowser" };
 
     await t.test(
-      "concurrent checkout retries create one order visible to staff",
-      async () => {
-        const { tableSessions, carts, cartItems } =
+      "HTTP checkout prices drafts, fences uncertain attempts and shares limits across phones",
+      async (checkoutTest) => {
+        const { checkoutAttempts, holidayOverrides, menuOptions, orders, settings } =
           await import("../../src/db/schema.ts");
-        const { placeOrder } =
-          await import("../../src/controllers/orders/public.ts");
-        const { loadCartView } = await import("../../src/lib/cart.ts");
-        const { listStaffOrders } =
-          await import("../../src/controllers/orders/staff.ts");
-        const [table] = await db
-          .insert(shopTables)
-          .values({
-            name: "Checkout integration table",
-            qrToken: newToken(),
-          })
-          .returning();
-        const [session] = await db
-          .insert(tableSessions)
-          .values({ tableId: table.id })
-          .returning();
-        const [cart] = await db
-          .insert(carts)
-          .values({ tableSessionId: session.id })
-          .returning();
-        const [category] = await db
-          .insert(categories)
-          .values({ name: "Checkout category" })
-          .returning();
-        const [item] = await db
-          .insert(menuItems)
-          .values({
-            categoryId: category.id,
-            name: "Checkout latte",
-            price: "120.00",
-          })
-          .returning();
-        await db.insert(cartItems).values({
-          cartId: cart.id,
-          menuItemId: item.id,
-          quantity: 2,
-          note: "less ice",
+        const { getStoreStatus } = await import("../../src/lib/storeHours.ts");
+        const { default: checkout } = await import("../../src/routes/orders/checkout.ts");
+        const { default: publicOrders } = await import("../../src/routes/orders/public.ts");
+        const { default: publicTables } = await import("../../src/routes/tables/public.ts");
+        const { tableRealtime } = await import("../../src/routes/realtime.ts");
+        const { closeTable, confirmOrder, listStaffOrders } = await import("../../src/controllers/orders/staff.ts");
+        const app = express();
+        app.use(express.json());
+        app.use("/tables/checkout", checkout);
+        app.use("/tables/orders", publicOrders);
+        app.use("/tables/realtime", tableRealtime);
+        app.use("/tables", publicTables);
+        const server = app.listen(0, "127.0.0.1");
+        checkoutTest.after(async () => {
+          server.closeAllConnections();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
         });
+        if (!server.listening)
+          await new Promise<void>((resolve) => server.once("listening", resolve));
+        const address = server.address();
+        assert.ok(address && typeof address !== "string");
+        const base = `http://127.0.0.1:${address.port}/tables/`;
 
-        const reviewed = await loadCartView(cart.id);
-        const body = {
-          cartId: cart.id,
-          version: cart.version,
+        const [table, anotherTable] = await db.insert(shopTables).values([
+          { name: "Independent checkout", qrToken: newToken(), orderLimit: 2 },
+          { name: "Another independent visit", qrToken: newToken() },
+        ]).returning();
+        const [category] = await db.insert(categories).values({ name: "Draft menu" }).returning();
+        const [item] = await db.insert(menuItems).values({
+          categoryId: category.id, name: "Draft latte", price: "100.00",
+        }).returning();
+        const [group] = await db.insert(menuOptionGroups).values({
+          name: "Milk", required: true, minSelections: 1, maxSelections: 1,
+        }).returning();
+        const [option] = await db.insert(menuOptions).values({
+          groupId: group.id, name: "Oat", priceDelta: "30.00",
+        }).returning();
+        await db.insert(menuItemOptionGroups).values({ menuItemId: item.id, optionGroupId: group.id });
+
+        async function http(path: string, body?: object, token = table.qrToken) {
+          const res = await fetch(`${base}${path}`, {
+            method: body ? "POST" : "GET",
+            headers: { "Content-Type": "application/json", "X-Table-Token": token },
+            body: body ? JSON.stringify(body) : undefined,
+            signal: AbortSignal.timeout(8_000),
+          });
+          return { status: res.status, body: await res.json() };
+        }
+        const opened = await http("open", { token: table.qrToken });
+        assert.equal(opened.status, 200);
+        const visit = opened.body.data;
+        assert.ok(!("cart" in visit));
+        const sessionId: string = visit.session.id;
+        const resumed = await http("resume", { token: table.qrToken, sessionId });
+        assert.equal(resumed.status, 200);
+        assert.ok(!("cart" in resumed.body.data));
+        const revisions = await http(`realtime/changes?sessionId=${sessionId}`);
+        assert.equal(revisions.status, 200);
+        assert.deepEqual(Object.keys(revisions.body.data.resources).sort(), ["menu", "orders", "store", "tables"]);
+
+        const draft = { sessionId, items: [{ menuItemId: item.id, quantity: 2, optionIds: [option.id], note: "less ice" }] };
+        const review = await http("checkout/review", draft);
+        assert.equal(review.status, 200);
+        assert.equal(review.body.data.totals.total, "260.00");
+        assert.deepEqual(await db.select().from(checkoutAttempts), []);
+        const submission = {
+          ...draft, customerName: "Alex", reviewToken: review.body.data.reviewToken,
           requestId: randomUUID(),
-          total: reviewed.totals.total,
-          reviewFingerprint: reviewed.reviewFingerprint,
-          customerName: "Alex",
         };
-        const attempts = [response(), response()];
-        await Promise.all(
-          attempts.map(async ({ res }) => {
-            res.locals = { tableSession: { table, session, cart } };
-            await placeOrder({ body } as Request, res);
-          }),
-        );
-        assert.deepEqual(
-          attempts.map(({ result }) => result.status).sort(),
-          [200, 201],
-        );
-        for (const { result } of attempts) {
-          assert.equal(result.body.data.order.id, body.requestId);
-          assert.deepEqual(result.body.data.cart.items, []);
-          assert.equal(result.body.data.cart.version, cart.version + 1);
+        assert.equal((await http("checkout", submission, anotherTable.qrToken)).body.code, "TABLE_SESSION_REQUIRED");
+        await db.update(menuOptions).set({ priceDelta: "35.00" }).where(eq(menuOptions.id, option.id));
+        assert.equal((await http("checkout", submission)).body.code, "CHECKOUT_REVIEW_REQUIRED");
+        const repriced = await http("checkout/review", draft);
+        assert.equal(repriced.body.data.totals.total, "270.00");
+        submission.reviewToken = repriced.body.data.reviewToken;
+        const changed = { ...submission, items: [{ ...draft.items[0], note: "extra ice" }] };
+        assert.equal((await http("checkout", changed)).body.code, "CHECKOUT_REVIEW_REQUIRED");
+        await db.update(menuOptions).set({ isAvailable: false }).where(eq(menuOptions.id, option.id));
+        assert.equal((await http("checkout", submission)).body.code, "OPTION_UNAVAILABLE");
+        await db.update(menuOptions).set({ isAvailable: true }).where(eq(menuOptions.id, option.id));
+        const { localDate } = await getStoreStatus();
+        await db.insert(holidayOverrides).values({ date: localDate, closed: true });
+        try {
+          assert.equal((await http("checkout", submission)).body.code, "STORE_CLOSED");
+        } finally {
+          await db.delete(holidayOverrides).where(eq(holidayOverrides.date, localDate));
+        }
+        await db.insert(settings).values({
+          key: "ordering_network",
+          value: JSON.stringify({ enabled: true, address: "127.0.0.2", terminalHash: null, updatedAt: null }),
+        });
+        try {
+          assert.equal((await http("checkout", submission)).body.code, "ORDERING_NETWORK_REQUIRED");
+        } finally {
+          await db.delete(settings).where(eq(settings.key, "ordering_network"));
         }
 
+        const sealed = { ...submission, requestId: randomUUID() };
+        const resolution = { sessionId, requestId: sealed.requestId };
+        assert.equal((await http("checkout/resolve", resolution)).body.code, "ORDER_ATTEMPT_CLOSED");
+        assert.equal((await http("checkout", sealed)).body.code, "ORDER_ATTEMPT_CLOSED");
+
+        const competing = { ...submission, requestId: randomUUID() };
+        const races = await Promise.all([http("checkout", submission), http("checkout", competing)]);
+        assert.deepEqual(races.map(({ status }) => status).sort(), [201, 409]);
+        assert.equal(races.find(({ status }) => status === 409)?.body.code, "ORDER_AWAITING_CONFIRMATION");
+        const receipt = races.find(({ status }) => status === 201)!.body.data;
+        const committed = races[0].status === 201 ? submission : competing;
+        const [order] = await db.select().from(orders).where(eq(orders.id, receipt.order.id));
+        assert.equal(order.customerName, "Alex");
+        assert.ok(!("customerName" in receipt.order));
+        assert.equal(receipt.order.status, "pending_confirmation");
         const board = response();
-        board.res.locals = {
-          query: {
-            tableId: table.id,
-            activeSessionOnly: true,
-            limit: 20,
-            offset: 0,
-          },
-        };
+        board.res.locals = { query: { tableId: table.id, activeSessionOnly: true, limit: 20, offset: 0 } };
         await listStaffOrders({} as Request, board.res);
         assert.equal(board.result.body.data.length, 1);
-        const [order] = board.result.body.data;
-        assert.equal(order.id, body.requestId);
-        assert.equal(order.customerName, "Alex");
-        assert.equal(order.status, "pending_confirmation");
-        assert.equal(order.items[0].name, "Checkout latte");
-        assert.equal(order.items[0].note, "less ice");
-        assert.equal(order.items[0].lineTotal, "240.00");
+        const [handoff] = board.result.body.data;
+        assert.equal(handoff.id, order.id);
+        assert.equal(handoff.customerName, "Alex");
+        assert.equal(handoff.items[0].note, "less ice");
+        assert.equal(handoff.items[0].lineTotal, "270.00");
+
+        const manager = await user("manager");
+        const confirmation = response();
+        const staff = { id: manager.id, role: manager.role };
+        await confirmOrder({ params: { id: order.id }, user: staff } as unknown as Request, confirmation.res);
+        assert.equal(confirmation.result.status, 200);
+        const replay = await http("checkout", committed);
+        assert.equal(replay.status, 200);
+        assert.deepEqual(replay.body.data, receipt);
+        assert.deepEqual((await http("checkout/resolve", { sessionId, requestId: committed.requestId })).body.data, receipt);
+        assert.equal((await http("checkout", { ...committed, customerName: "Another name" })).body.code, "CHECKOUT_REQUEST_CONFLICT");
+        assert.equal((await http(`orders?sessionId=${sessionId}`)).body.data.orders[0].status, "received");
+
+        const lastSlot = await Promise.all([
+          http("checkout", { ...submission, requestId: randomUUID() }),
+          http("checkout", { ...submission, requestId: randomUUID() }),
+        ]);
+        assert.deepEqual(lastSlot.map(({ status }) => status).sort(), [201, 409]);
+        assert.equal(lastSlot.find(({ status }) => status === 409)?.body.code, "ORDER_LIMIT_REACHED");
+        const tracking = await http(`orders?sessionId=${sessionId}`);
+        assert.equal(tracking.body.data.orders.length, 2);
+        assert.equal(tracking.body.data.summary.ordersRemaining, 0);
+
+        const cancelled = await http(`orders/${order.id}/cancel?sessionId=${sessionId}`, {});
+        assert.equal(cancelled.body.data.status, "cancelled");
+        const close = response();
+        await closeTable({
+          params: { tableId: String(table.id) }, user: staff, body: { overrideUnpaid: true },
+        } as unknown as Request, close.res);
+        assert.equal(close.result.status, 200);
+        const replacement = await http("open", { token: table.qrToken });
+        assert.notEqual(replacement.body.data.session.id, sessionId);
+        assert.equal((await http("checkout", committed)).body.code, "TABLE_SESSION_REQUIRED");
+        const nextDraft = { ...draft, sessionId: replacement.body.data.session.id };
+        const nextReview = await http("checkout/review", nextDraft);
+        const nextSubmission = {
+          ...committed, ...nextDraft, requestId: randomUUID(), reviewToken: nextReview.body.data.reviewToken,
+        };
+        const [placed, resolved] = await Promise.all([
+          http("checkout", nextSubmission),
+          http("checkout/resolve", { sessionId: nextDraft.sessionId, requestId: nextSubmission.requestId }),
+        ]);
+        if (placed.status === 201) {
+          assert.equal(resolved.status, 200);
+          assert.deepEqual(resolved.body.data, placed.body.data);
+        } else {
+          assert.equal(placed.body.code, "ORDER_ATTEMPT_CLOSED");
+          assert.equal(resolved.body.code, "ORDER_ATTEMPT_CLOSED");
+          const afterSeal = await http(`orders?sessionId=${nextDraft.sessionId}`);
+          assert.equal(afterSeal.body.data.orders.length, 0);
+        }
+
+        const otherVisit = await http("open", { token: anotherTable.qrToken });
+        const otherDraft = { ...draft, sessionId: otherVisit.body.data.session.id };
+        const otherReview = await http("checkout/review", otherDraft, anotherTable.qrToken);
+        const retry = {
+          ...committed, ...otherDraft, reviewToken: otherReview.body.data.reviewToken,
+        };
+        const retryResults = await Promise.all([
+          http("checkout", retry, anotherTable.qrToken),
+          http("checkout", retry, anotherTable.qrToken),
+        ]);
+        assert.deepEqual(retryResults.map(({ status }) => status).sort(), [200, 201]);
+        assert.deepEqual(retryResults[0].body.data, retryResults[1].body.data);
+        assert.notEqual(retryResults[0].body.data.order.id, order.id);
       },
     );
 
@@ -258,7 +362,7 @@ test(
       async () => {
         const { readRevisions } =
           await import("../../src/lib/realtime/revisions.ts");
-        const { tableSessions, carts, orders } =
+        const { tableSessions, orders } =
           await import("../../src/db/schema.ts");
         const [tableA, tableB] = await db
           .insert(shopTables)
@@ -275,11 +379,6 @@ test(
           .insert(tableSessions)
           .values({ tableId: tableB.id })
           .returning();
-        const [cartA] = await db
-          .insert(carts)
-          .values({ tableSessionId: sessionA.id })
-          .returning();
-        await db.insert(carts).values({ tableSessionId: sessionB.id });
         const scopeA = {
           kind: "table" as const,
           tableId: tableA.id,
@@ -294,51 +393,24 @@ test(
         const beforeB = await readRevisions(scopeB);
         const beforeStaff = await readRevisions({ kind: "staff" });
         const writer = await pool.connect();
+        const orderId = randomUUID();
+        const insertOrder = () => writer.query(
+          "insert into orders (id, order_number, table_id, table_session_id, status, subtotal, total) values ($1, $2, $3, $4, 'pending_confirmation', 100, 100)",
+          [orderId, "20261112-001", tableA.id, sessionA.id],
+        );
         try {
           await writer.query("begin");
-          await writer.query(
-            "update carts set version = version + 1 where id = $1",
-            [cartA.id],
-          );
-          assert.equal(
-            (await readRevisions(scopeA)).resources.cart,
-            beforeA.resources.cart,
-          );
+          await insertOrder();
+          assert.equal((await readRevisions(scopeA)).resources.orders, beforeA.resources.orders);
           await writer.query("rollback");
-          assert.equal(
-            (await readRevisions(scopeA)).resources.cart,
-            beforeA.resources.cart,
-          );
+          assert.equal((await readRevisions(scopeA)).resources.orders, beforeA.resources.orders);
           await writer.query("begin");
-          await writer.query(
-            "update carts set version = version + 1 where id = $1",
-            [cartA.id],
-          );
+          await insertOrder();
           await writer.query("commit");
         } finally {
           await writer.query("rollback");
           writer.release();
         }
-        assert.notEqual(
-          (await readRevisions(scopeA)).resources.cart,
-          beforeA.resources.cart,
-        );
-        assert.equal(
-          (await readRevisions(scopeB)).resources.cart,
-          beforeB.resources.cart,
-        );
-
-        const [order] = await db
-          .insert(orders)
-          .values({
-            orderNumber: "20261112-001",
-            tableId: tableA.id,
-            tableSessionId: sessionA.id,
-            status: "pending_confirmation",
-            subtotal: "100.00",
-            total: "100.00",
-          })
-          .returning();
         const placed = await readRevisions(scopeA);
         assert.notEqual(placed.resources.orders, beforeA.resources.orders);
         assert.equal(
@@ -352,7 +424,7 @@ test(
         await db
           .update(orders)
           .set({ status: "rejected", rejectionReason: "expired" })
-          .where(eq(orders.id, order.id));
+          .where(eq(orders.id, orderId));
         assert.notEqual(
           (await readRevisions(scopeA)).resources.orders,
           placed.resources.orders,
